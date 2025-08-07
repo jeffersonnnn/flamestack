@@ -1,11 +1,9 @@
-export { BaseTracer, defaultClock } from './base-tracer';
-export type {
-  Clock,
-  SpanId,
-  SpanOptions,
-  SpanRecord,
-  SpanSink,
-  SpanStatus,
-  Tracer,
-  TracerOptions,
-} from './types';
+export * from './types';
+export * from './base-tracer';
+export {
+  NodeTracer,
+  isNodeEnvironment,
+  type NodeTracerOptions,
+  type AsyncSpanRecord,
+  type CollapsedStack,
+} from './node-tracer';
