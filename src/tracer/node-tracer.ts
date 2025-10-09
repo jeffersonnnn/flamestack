@@ -1,32 +1,42 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { BaseTracer } from './base-tracer';
-import type { ContextStore, Span, TracerOptions } from './types';
+import type { ContextStore, SpanId, TracerOptions } from './types';
 
 /**
- * ContextStore backed by Node's AsyncLocalStorage, which follows the logical
- * call chain through promises, timers and other async resources.
+ * Context store backed by Node's AsyncLocalStorage. The active span id is
+ * carried automatically through promises, timers and other async resources.
  */
-export class AsyncLocalContextStore<T> implements ContextStore<T> {
-  private readonly als = new AsyncLocalStorage<T>();
+class AsyncLocalContextStore implements ContextStore {
+  private readonly als = new AsyncLocalStorage<SpanId>();
 
-  get(): T | undefined {
-    return this.als.getStore();
+  current(): SpanId | null {
+    return this.als.getStore() ?? null;
   }
 
-  run<R>(value: T, fn: () => R): R {
-    return this.als.run(value, fn);
+  runWith<T>(spanId: SpanId, fn: () => T): T {
+    return this.als.run(spanId, fn);
+  }
+
+  dispose(): void {
+    this.als.disable();
   }
 }
 
 /**
- * Tracer for Node.js runtimes. Async boundaries are handled transparently
- * via AsyncLocalStorage, so no manual context passing is required.
+ * Async-aware tracer for Node.js.
+ *
+ * @example
+ * const tracer = new NodeTracer({ name: 'request' });
+ * tracer.start();
+ * await tracer.trace('handler', () => handle(req));
+ * const trace = tracer.stop();
  */
 export class NodeTracer extends BaseTracer {
   constructor(options: TracerOptions = {}) {
-    super(new AsyncLocalContextStore<Span>(), {
-      now: options.now ?? (() => performance.now()),
-      maxSpans: options.maxSpans,
-    });
+    super(options);
+  }
+
+  protected createContextStore(): ContextStore {
+    return new AsyncLocalContextStore();
   }
 }
