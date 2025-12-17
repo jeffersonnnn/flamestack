@@ -1,149 +1,157 @@
-import type {
-  ContextStore,
-  SpanId,
-  SpanRecord,
-  TraceRecord,
-  Tracer,
-  TracerOptions,
-} from './types';
+import type { SpanRecord, Trace, TracerOptions } from './types';
+
+/**
+ * Minimal abstraction over an async context propagation mechanism.
+ *
+ * Node.js implements this with AsyncLocalStorage while the browser
+ * implementation relies on a synchronous slot combined with a Promise
+ * wrapper that re-binds continuations to the span active at registration.
+ */
+export interface ContextStore<T> {
+  /** Returns the value bound to the current logical execution context. */
+  get(): T | undefined;
+  /** Runs `fn` with `value` bound as the current context value. */
+  run<R>(value: T, fn: () => R): R;
+  /** Optional hook for releasing global resources (patches, storages). */
+  dispose?(): void;
+}
 
 const DEFAULT_MAX_SPANS = 100_000;
 
-const defaultNow = (): number =>
-  typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
+function defaultClock(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     value !== null &&
     (typeof value === 'object' || typeof value === 'function') &&
-    typeof (value as { then?: unknown }).then === 'function'
+    typeof (value as PromiseLike<unknown>).then === 'function'
   );
 }
 
 /**
  * Shared span bookkeeping for all tracer implementations.
  *
- * Subclasses only need to provide a {@link ContextStore} describing how the
- * active span is propagated across async boundaries in their runtime.
+ * Subclasses only need to supply a {@link ContextStore}; span creation,
+ * completion of sync/async work and trace collection live here so the
+ * environment-specific tracers no longer duplicate that logic.
  */
-export abstract class BaseTracer implements Tracer {
-  readonly name: string;
+export abstract class BaseTracer {
+  protected abstract readonly store: ContextStore<SpanRecord>;
 
-  protected readonly now: () => number;
-  protected readonly maxSpans: number;
-
-  private store: ContextStore | null = null;
   private spans: SpanRecord[] = [];
-  private nextId: SpanId = 1;
+  private nextId = 1;
+  private origin: number;
   private dropped = 0;
-  private startedAt = 0;
-  private recording = false;
+  private readonly clock: () => number;
+  private readonly maxSpans: number;
 
-  constructor(options: TracerOptions = {}) {
-    this.name = options.name ?? 'trace';
-    this.now = options.now ?? defaultNow;
+  constructor(protected readonly options: TracerOptions = {}) {
+    this.clock = options.clock ?? defaultClock;
     this.maxSpans = options.maxSpans ?? DEFAULT_MAX_SPANS;
+    this.origin = this.clock();
   }
 
-  /** Creates the runtime-specific context store for a new session. */
-  protected abstract createContextStore(): ContextStore;
-
-  isRecording(): boolean {
-    return this.recording;
+  /** Milliseconds elapsed since the tracer was created or last reset. */
+  protected now(): number {
+    return this.clock() - this.origin;
   }
 
-  start(): void {
-    if (this.recording) {
-      throw new Error(`Tracer "${this.name}" is already recording`);
-    }
-    this.spans = [];
-    this.nextId = 1;
-    this.dropped = 0;
-    this.startedAt = this.now();
-    this.store = this.createContextStore();
-    this.recording = true;
+  /** The span associated with the current logical call stack, if any. */
+  currentSpan(): SpanRecord | undefined {
+    return this.store.get();
   }
 
-  stop(): TraceRecord {
-    if (!this.recording) {
-      throw new Error(`Tracer "${this.name}" is not recording`);
-    }
-    const endedAt = this.now();
-    this.recording = false;
-    this.store?.dispose();
-    this.store = null;
-
-    // Close any spans still in flight so the resulting tree is well-formed.
-    for (const span of this.spans) {
-      if (span.end === null) span.end = endedAt;
-    }
-
-    return {
-      name: this.name,
-      startedAt: this.startedAt,
-      endedAt,
-      spans: this.spans,
-      dropped: this.dropped,
-    };
-  }
-
-  trace<T>(name: string, fn: () => T, metadata?: Record<string, unknown>): T {
-    const store = this.store;
-    if (!this.recording || store === null) {
+  /**
+   * Executes `fn` inside a new span named `name`. If `fn` returns a
+   * thenable, the span ends when it settles; otherwise it ends synchronously.
+   */
+  trace<R>(name: string, fn: () => R): R {
+    const span = this.openSpan(name);
+    if (!span) {
       return fn();
     }
 
-    const span = this.openSpan(name, store.current(), metadata);
-    if (span === null) {
-      return fn();
-    }
-
-    let result: T;
+    let result: R;
     try {
-      result = store.runWith(span.id, fn);
+      result = this.store.run(span, fn);
     } catch (error) {
-      this.closeSpan(span);
+      this.closeSpan(span, true);
       throw error;
     }
 
     if (isThenable(result)) {
-      span.async = true;
-      const close = (): void => this.closeSpan(span);
-      result.then(close, close);
-      return result;
+      result.then(
+        () => this.closeSpan(span, false),
+        () => this.closeSpan(span, true),
+      );
+    } else {
+      this.closeSpan(span, false);
     }
-
-    this.closeSpan(span);
     return result;
   }
 
-  private openSpan(
-    name: string,
-    parentId: SpanId | null,
-    metadata?: Record<string, unknown>,
-  ): SpanRecord | null {
+  /** Returns a function that traces every invocation of `fn` under `name`. */
+  wrap<A extends unknown[], R>(name: string, fn: (...args: A) => R): (...args: A) => R {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const tracer = this;
+    return function wrapped(this: unknown, ...args: A): R {
+      return tracer.trace(name, () => fn.apply(this, args));
+    };
+  }
+
+  /** Snapshot of all spans recorded so far. Open spans have `end` unset. */
+  collect(): Trace {
+    const spans = this.spans.map((span) => ({ ...span }));
+    let endTime = 0;
+    for (const span of spans) {
+      const end = span.end ?? span.start;
+      if (end > endTime) endTime = end;
+    }
+    return {
+      spans,
+      startTime: 0,
+      endTime,
+      droppedSpans: this.dropped,
+    };
+  }
+
+  /** Clears recorded spans and restarts the clock origin. */
+  reset(): void {
+    this.spans = [];
+    this.nextId = 1;
+    this.dropped = 0;
+    this.origin = this.clock();
+  }
+
+  /** Releases environment resources held by the context store. */
+  dispose(): void {
+    this.store.dispose?.();
+  }
+
+  private openSpan(name: string): SpanRecord | undefined {
     if (this.spans.length >= this.maxSpans) {
       this.dropped++;
-      return null;
+      return undefined;
     }
+    const parent = this.store.get();
     const span: SpanRecord = {
       id: this.nextId++,
-      parentId,
+      parentId: parent ? parent.id : null,
       name,
       start: this.now(),
-      end: null,
-      async: false,
     };
-    if (metadata !== undefined) span.metadata = metadata;
     this.spans.push(span);
     return span;
   }
 
-  private closeSpan(span: SpanRecord): void {
-    if (span.end === null) {
-      span.end = this.now();
-    }
+  private closeSpan(span: SpanRecord, errored: boolean): void {
+    if (span.end !== undefined) return;
+    span.end = this.now();
+    if (errored) span.error = true;
   }
 }
