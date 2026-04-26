@@ -1,15 +1,14 @@
+export * from './speedscope';
 export {
-  SPEEDSCOPE_SCHEMA,
-  toSpeedscope,
-  serializeSpeedscope,
-} from './speedscope';
+  importCpuProfile,
+  isCpuProfile,
+  CpuProfileParseError,
+} from './cpuprofile';
 export type {
-  SpeedscopeUnit,
-  SpeedscopeFrame,
-  SpeedscopeEvent,
-  SpeedscopeEventedProfile,
-  SpeedscopeFile,
-  ExportableNode,
-  ExportProfileInput,
-  SpeedscopeExportOptions,
-} from './speedscope';
+  CpuProfile,
+  CpuProfileNode,
+  CpuProfileCallFrame,
+  CpuProfileImportOptions,
+  ImportedProfile,
+  ImportedFrameNode,
+} from './cpuprofile';
