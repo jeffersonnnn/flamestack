@@ -1,164 +1,94 @@
 # flamestack
 
-Render interactive **flame** and **icicle** graphs from async call traces captured in the browser or Node.js.
+Interactive icicle and flame graphs from **async** call traces, captured in the
+browser or Node.js.
 
-flamestack ships three loosely coupled layers. You can use them together or on their own:
+Most profilers show you physical stacks, which fall apart as soon as an
+`await` is involved. flamestack records logical call stacks so that work done
+after an `await` is still attributed to the function that started it.
 
-| Layer      | Entry point            | Purpose                                                           |
-| ---------- | ---------------------- | ----------------------------------------------------------------- |
-| `tracer`   | `flamestack/tracer`    | Capture logical (async-aware) call stacks at runtime              |
-| `core`     | `flamestack`           | Aggregate samples into a `FrameTree` with self/total timings       |
-| `renderer` | `flamestack/renderer`  | Draw a `FrameTree` to a `<canvas>` with zoom, pan, and search     |
-| `io`       | `flamestack/io`        | Export to speedscope JSON and import Chrome `.cpuprofile` files   |
+## Features
 
-> **Status:** pre-1.0. The public API may still change between minor versions.
+- Async-aware tracer using `AsyncLocalStorage` on Node and a promise wrapper in
+  the browser
+- Canvas-based flame and icicle renderer with smooth zoom, pan, and search
+  highlighting
+- Export to speedscope-compatible JSON
+- Import of Chrome DevTools `.cpuprofile` files
 
 ## Installation
 
 ```sh
 npm install flamestack
-# or
-pnpm add flamestack
 ```
-
-flamestack has no runtime dependencies. The Node tracer requires Node.js 16.4+ (for a stable `AsyncLocalStorage`).
 
 ## Quick start
 
+### 1. Capture a trace
+
 ```ts
-import { createTracer } from 'flamestack/tracer';
-import { FrameTree } from 'flamestack';
-import { CanvasRenderer } from 'flamestack/renderer';
+import { createTracer } from 'flamestack';
 
 const tracer = createTracer();
 
-await tracer.trace('loadDashboard', async () => {
-  await tracer.trace('fetchUser', () => fetch('/api/user'));
-  await tracer.trace('fetchWidgets', () => fetch('/api/widgets'));
-});
+async function handleRequest(id: string) {
+  return tracer.trace('handleRequest', async () => {
+    const user = await tracer.trace('loadUser', () => db.users.find(id));
+    return tracer.trace('renderPage', () => render(user));
+  });
+}
 
+tracer.start();
+await handleRequest('42');
 const trace = tracer.stop();
-const tree = FrameTree.fromTrace(trace);
+```
 
+### 2. Render it
+
+```ts
+import { FrameTree, CanvasRenderer, attachInteraction } from 'flamestack';
+
+const tree = FrameTree.fromTrace(trace);
 const canvas = document.querySelector('canvas')!;
+
 const renderer = new CanvasRenderer(canvas, { mode: 'flame' });
 renderer.setTree(tree);
+
+// wheel to zoom, drag to pan, click a frame to focus it
+attachInteraction(renderer);
+
+renderer.search(/loadUser/);
 ```
 
-## Tracing
+Switch `mode` to `'icicle'` to draw roots at the top instead of the bottom.
 
-`createTracer()` picks the right implementation for the current environment:
-
-- **Node.js** uses `AsyncLocalStorage` so that parent/child relationships survive `await`, timers, and event emitters.
-- **Browsers** use a lightweight Promise wrapper that propagates the active frame through `then` callbacks.
-
-You can also import a specific implementation directly:
-
-```ts
-import { NodeTracer } from 'flamestack/tracer';
-
-const tracer = new NodeTracer({ clock: () => performance.now() });
-```
-
-### Wrapping functions
-
-```ts
-// Trace a single call
-const user = await tracer.trace('fetchUser', () => api.getUser(id));
-
-// Wrap a function once and reuse it
-const getUser = tracer.wrap('fetchUser', api.getUser.bind(api));
-```
-
-Concurrent work is attributed correctly: two `fetch` calls running in parallel under the same parent appear as siblings rather than being nested in whichever started first.
-
-### Tracer options
-
-| Option       | Type             | Default             | Description                                         |
-| ------------ | ---------------- | ------------------- | --------------------------------------------------- |
-| `clock`      | `() => number`   | `performance.now`   | High-resolution time source in milliseconds         |
-| `maxDepth`   | `number`         | `256`               | Frames deeper than this are collapsed into a parent |
-| `rootName`   | `string`         | `'(root)'`          | Name of the synthetic root frame                    |
-
-## Rendering
-
-`CanvasRenderer` draws a `FrameTree` onto a `<canvas>` element and handles device pixel ratio scaling automatically.
-
-```ts
-const renderer = new CanvasRenderer(canvas, {
-  mode: 'icicle',      // 'flame' (root at bottom) or 'icicle' (root at top)
-  rowHeight: 18,
-  font: '12px ui-monospace, monospace',
-});
-
-renderer.setTree(tree);
-renderer.search(/fetch/);   // highlight matching frames, dim the rest
-renderer.zoomTo(frame);     // zoom so that `frame` fills the viewport
-renderer.resetZoom();
-```
-
-### Interaction
-
-When `interactive` is enabled (the default), the renderer attaches pointer and wheel handlers:
-
-- **Scroll / pinch** — zoom around the cursor
-- **Drag** — pan horizontally
-- **Click** a frame — zoom to it
-- **Double-click** empty space — reset zoom
-
-Listen for frame events to build your own tooltips or side panels:
-
-```ts
-renderer.on('hover', (frame) => {
-  tooltip.textContent = frame ? `${frame.name} — ${frame.total.toFixed(2)} ms` : '';
-});
-
-renderer.on('select', (frame) => console.log('selected', frame));
-```
-
-Call `renderer.destroy()` to remove listeners when unmounting.
-
-### Colors
-
-Frames are colored by a stable hash of their name so the same function keeps the same color across renders. Provide a custom palette via the `color` option:
-
-```ts
-new CanvasRenderer(canvas, {
-  color: (frame) => (frame.name.startsWith('db.') ? '#d97706' : undefined),
-});
-```
-
-Returning `undefined` falls back to the default hashed color.
-
-## Import and export
+### 3. Export or import
 
 ```ts
 import { toSpeedscope, fromCpuProfile } from 'flamestack/io';
 
-// Export a trace for https://www.speedscope.app
-const json = toSpeedscope(trace, { name: 'dashboard load' });
-await fs.writeFile('trace.speedscope.json', JSON.stringify(json));
+// open the result at https://www.speedscope.app
+const json = JSON.stringify(toSpeedscope(trace, { name: 'request 42' }));
 
-// Load a profile recorded in Chrome DevTools
-const profile = JSON.parse(await fs.readFile('page.cpuprofile', 'utf8'));
-const tree = FrameTree.fromTrace(fromCpuProfile(profile));
+// load a profile saved from Chrome DevTools or `node --cpu-prof`
+const imported = fromCpuProfile(await file.text());
+renderer.setTree(FrameTree.fromTrace(imported));
 ```
 
-See [`docs/formats.md`](docs/formats.md) for details on how fields are mapped between formats.
+## Documentation
 
-## Roadmap
-
-- Diff mode: overlay two traces and color frames by regression or improvement
-- Framework-agnostic `<flame-stack>` embeddable component
-- Optional React and Svelte wrappers
+- [Async tracing internals](docs/tracing.md) - how logical stacks are
+  reconstructed and the limits of browser tracing
+- [File formats](docs/formats.md) - details of speedscope export and
+  `.cpuprofile` import
 
 ## Development
 
 ```sh
-pnpm install
-pnpm test        # vitest
-pnpm lint        # eslint
-pnpm build       # tsup -> dist/
+npm install
+npm run build    # bundle with tsup
+npm test         # run vitest
+npm run lint
 ```
 
 ## License
