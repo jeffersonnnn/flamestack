@@ -1,21 +1,7 @@
-/**
- * Export frame trees to the speedscope file format.
- *
- * Spec: https://www.speedscope.app/file-format-schema.json
- *
- * Each tree becomes one "evented" profile. Children are placed back to back
- * inside their parent's time span, which matches how flame graphs lay them out.
- */
+import type { FrameInfo, FrameNode, FrameTree } from '../core/types';
+import { FrameTable, frameKey } from './frame-table';
 
 export const SPEEDSCOPE_SCHEMA = 'https://www.speedscope.app/file-format-schema.json';
-
-export type SpeedscopeUnit =
-  | 'none'
-  | 'nanoseconds'
-  | 'microseconds'
-  | 'milliseconds'
-  | 'seconds'
-  | 'bytes';
 
 export interface SpeedscopeFrame {
   name: string;
@@ -33,172 +19,144 @@ export interface SpeedscopeEvent {
 export interface SpeedscopeEventedProfile {
   type: 'evented';
   name: string;
-  unit: SpeedscopeUnit;
+  unit: 'milliseconds';
   startValue: number;
   endValue: number;
   events: SpeedscopeEvent[];
 }
 
 export interface SpeedscopeFile {
-  $schema: typeof SPEEDSCOPE_SCHEMA;
+  $schema: string;
+  name?: string;
+  exporter?: string;
+  activeProfileIndex?: number;
   shared: { frames: SpeedscopeFrame[] };
   profiles: SpeedscopeEventedProfile[];
-  name?: string;
-  activeProfileIndex?: number;
-  exporter?: string;
+}
+
+function toSpeedscopeFrame(frame: FrameInfo): SpeedscopeFrame {
+  const out: SpeedscopeFrame = { name: frame.name };
+  if (frame.file !== undefined) out.file = frame.file;
+  if (frame.line !== undefined) out.line = frame.line;
+  if (frame.column !== undefined) out.col = frame.column;
+  return out;
+}
+
+function fromSpeedscopeFrame(frame: SpeedscopeFrame): FrameInfo {
+  return { name: frame.name, file: frame.file, line: frame.line, column: frame.col };
 }
 
 /**
- * Minimal structural shape required for export. Kept separate from the core
- * frame tree types so any tree with these fields can be exported.
+ * Serializes a frame tree as a single evented speedscope profile.
+ * Children are laid out sequentially from the parent's open time;
+ * remaining self time follows the last child.
  */
-export interface ExportableNode {
-  name: string;
-  /** Inclusive value (self + children). */
-  value: number;
-  file?: string;
-  line?: number;
-  column?: number;
-  children: readonly ExportableNode[];
-}
-
-export interface ExportProfileInput {
-  name: string;
-  root: ExportableNode;
-  /**
-   * When true the root node itself is emitted as a frame. Synthetic roots
-   * (e.g. "(root)") are usually skipped.
-   */
-  includeRoot?: boolean;
-}
-
-export interface SpeedscopeExportOptions {
-  name?: string;
-  unit?: SpeedscopeUnit;
-  exporter?: string;
-  activeProfileIndex?: number;
-}
-
-class FrameTable {
-  readonly frames: SpeedscopeFrame[] = [];
-  private readonly index = new Map<string, number>();
-
-  intern(node: ExportableNode): number {
-    const key = `${node.name}\u0000${node.file ?? ''}\u0000${node.line ?? ''}\u0000${node.column ?? ''}`;
-    const existing = this.index.get(key);
-    if (existing !== undefined) return existing;
-
-    const frame: SpeedscopeFrame = { name: node.name || '(anonymous)' };
-    if (node.file) frame.file = node.file;
-    if (node.line !== undefined) frame.line = node.line;
-    if (node.column !== undefined) frame.col = node.column;
-
-    const id = this.frames.length;
-    this.frames.push(frame);
-    this.index.set(key, id);
-    return id;
-  }
-}
-
-function durationOf(node: ExportableNode): number {
-  let childSum = 0;
-  for (const child of node.children) childSum += durationOf(child);
-  const own = Number.isFinite(node.value) && node.value > 0 ? node.value : 0;
-  return Math.max(own, childSum);
-}
-
-interface WorkItem {
-  node: ExportableNode;
-  start: number;
-  phase: 'open' | 'close';
-  frame: number;
-  duration: number;
-}
-
-function buildEvents(
-  roots: readonly ExportableNode[],
-  table: FrameTable,
-): { events: SpeedscopeEvent[]; end: number } {
+export function exportSpeedscope(tree: FrameTree, name = 'flamestack'): SpeedscopeFile {
+  const table = new FrameTable();
   const events: SpeedscopeEvent[] = [];
-  const durations = new Map<ExportableNode, number>();
-  const duration = (n: ExportableNode): number => {
-    let d = durations.get(n);
-    if (d === undefined) {
-      d = durationOf(n);
-      durations.set(n, d);
+
+  const emit = (node: FrameNode, at: number): number => {
+    const frame = table.intern(node.frame);
+    events.push({ type: 'O', frame, at });
+    let cursor = at;
+    for (const child of node.children) {
+      cursor = emit(child, cursor);
     }
-    return d;
+    const end = Math.max(cursor, at + node.totalTime);
+    events.push({ type: 'C', frame, at: end });
+    return end;
   };
 
-  const stack: WorkItem[] = [];
   let cursor = 0;
-  const pushSiblings = (nodes: readonly ExportableNode[], start: number): void => {
-    // Compute start offsets, then push in reverse so the first sibling pops first.
-    const items: WorkItem[] = [];
-    let t = start;
-    for (const node of nodes) {
-      const d = duration(node);
-      if (d <= 0) continue;
-      items.push({ node, start: t, phase: 'open', frame: table.intern(node), duration: d });
-      t += d;
+  for (const child of tree.root.children) {
+    cursor = emit(child, cursor);
+  }
+
+  return {
+    $schema: SPEEDSCOPE_SCHEMA,
+    name,
+    exporter: 'flamestack',
+    activeProfileIndex: 0,
+    shared: { frames: table.toArray().map(toSpeedscopeFrame) },
+    profiles: [
+      {
+        type: 'evented',
+        name,
+        unit: 'milliseconds',
+        startValue: 0,
+        endValue: Math.max(cursor, tree.root.totalTime),
+        events,
+      },
+    ],
+  };
+}
+
+function createNode(id: number, frame: FrameInfo, parent: FrameNode | null): FrameNode {
+  return { id, frame, selfTime: 0, totalTime: 0, children: [], parent };
+}
+
+/**
+ * Rebuilds a frame tree from an evented speedscope profile. Sibling calls
+ * with the same frame identity are merged into a single node.
+ */
+export function importSpeedscope(file: SpeedscopeFile, profileIndex = file.activeProfileIndex ?? 0): FrameTree {
+  const profile = file.profiles[profileIndex];
+  if (!profile || profile.type !== 'evented') {
+    throw new Error(`Speedscope profile ${profileIndex} is missing or not evented`);
+  }
+
+  const table = FrameTable.from(file.shared.frames.map(fromSpeedscopeFrame));
+  let nextId = 0;
+  const root = createNode(nextId++, { name: profile.name || '(root)' }, null);
+  const childIndex = new WeakMap<FrameNode, Map<string, FrameNode>>();
+
+  const childFor = (parent: FrameNode, frame: FrameInfo): FrameNode => {
+    let byKey = childIndex.get(parent);
+    if (!byKey) {
+      byKey = new Map();
+      childIndex.set(parent, byKey);
     }
-    for (let i = items.length - 1; i >= 0; i--) stack.push(items[i]);
+    const key = frameKey(frame);
+    let child = byKey.get(key);
+    if (!child) {
+      child = createNode(nextId++, frame, parent);
+      parent.children.push(child);
+      byKey.set(key, child);
+    }
+    return child;
   };
 
-  pushSiblings(roots, 0);
-  for (const r of roots) cursor += duration(r);
+  const stack: Array<{ node: FrameNode; frame: number; openedAt: number; childTime: number }> = [];
+  let current = root;
 
-  while (stack.length > 0) {
-    const item = stack.pop()!;
-    if (item.phase === 'close') {
-      events.push({ type: 'C', frame: item.frame, at: item.start + item.duration });
+  for (const event of profile.events) {
+    if (event.type === 'O') {
+      const node = childFor(current, table.get(event.frame));
+      stack.push({ node, frame: event.frame, openedAt: event.at, childTime: 0 });
+      current = node;
       continue;
     }
-    events.push({ type: 'O', frame: item.frame, at: item.start });
-    stack.push({ ...item, phase: 'close' });
-    pushSiblings(item.node.children, item.start);
+
+    const top = stack.pop();
+    if (!top || top.frame !== event.frame) {
+      throw new Error(`Unbalanced speedscope close event for frame ${event.frame} at ${event.at}`);
+    }
+    const duration = Math.max(0, event.at - top.openedAt);
+    top.node.totalTime += duration;
+    top.node.selfTime += Math.max(0, duration - top.childTime);
+    const parentEntry = stack[stack.length - 1];
+    if (parentEntry) parentEntry.childTime += duration;
+    else root.totalTime += duration;
+    current = parentEntry ? parentEntry.node : root;
   }
 
-  return { events, end: cursor };
-}
+  if (stack.length > 0) {
+    throw new Error(`Speedscope profile has ${stack.length} unclosed frame(s)`);
+  }
 
-export function toSpeedscope(
-  inputs: readonly ExportProfileInput[],
-  options: SpeedscopeExportOptions = {},
-): SpeedscopeFile {
-  const table = new FrameTable();
-  const unit = options.unit ?? 'milliseconds';
-
-  const profiles: SpeedscopeEventedProfile[] = inputs.map((input) => {
-    const roots = input.includeRoot ? [input.root] : input.root.children;
-    const { events, end } = buildEvents(roots, table);
-    return {
-      type: 'evented',
-      name: input.name,
-      unit,
-      startValue: 0,
-      endValue: end,
-      events,
-    };
-  });
-
-  const file: SpeedscopeFile = {
-    $schema: SPEEDSCOPE_SCHEMA,
-    shared: { frames: table.frames },
-    profiles,
-    exporter: options.exporter ?? 'flamestack',
+  return {
+    root,
+    startTime: profile.startValue,
+    endTime: profile.endValue,
   };
-  if (options.name) file.name = options.name;
-  if (options.activeProfileIndex !== undefined) {
-    file.activeProfileIndex = options.activeProfileIndex;
-  }
-  return file;
-}
-
-export function serializeSpeedscope(
-  inputs: readonly ExportProfileInput[],
-  options: SpeedscopeExportOptions = {},
-  space?: number,
-): string {
-  return JSON.stringify(toSpeedscope(inputs, options), null, space);
 }
