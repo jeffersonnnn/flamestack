@@ -1,19 +1,19 @@
 /**
- * Importer for Chrome DevTools / V8 `.cpuprofile` files.
+ * Import of Chrome DevTools / V8 `.cpuprofile` files.
  *
- * A `.cpuprofile` is a sampled call tree. Each node has a call frame and a
- * list of child node ids. Self time is derived from the `samples` and
- * `timeDeltas` arrays when present, falling back to `hitCount` multiplied by
- * the average sampling interval otherwise.
- *
- * All times in the resulting tree are expressed in milliseconds.
+ * The format is a sampled call tree: `nodes` describes the tree, `samples`
+ * lists the leaf node id observed at each tick and `timeDeltas[i]` is the
+ * gap in microseconds between sample `i - 1` and sample `i` (with sample 0
+ * measured from `startTime`).
  */
 
 export interface CpuProfileCallFrame {
   functionName: string;
   scriptId: string | number;
   url: string;
+  /** 0-based line number, -1 when unknown. */
   lineNumber: number;
+  /** 0-based column number, -1 when unknown. */
   columnNumber: number;
 }
 
@@ -22,6 +22,7 @@ export interface CpuProfileNode {
   callFrame: CpuProfileCallFrame;
   hitCount?: number;
   children?: number[];
+  /** Present in profiles produced by newer V8 versions / Node --cpu-prof. */
   parent?: number;
 }
 
@@ -33,248 +34,154 @@ export interface CpuProfile {
   timeDeltas?: number[];
 }
 
-export interface ImportedFrameNode {
+export interface ImportedFrame {
   name: string;
   file?: string;
+  /** 1-based line number. */
   line?: number;
-  column?: number;
-  /** Time spent in this frame excluding children, in ms. */
-  selfTime: number;
-  /** Time spent in this frame including children, in ms. */
-  totalTime: number;
-  children: ImportedFrameNode[];
+  /** 1-based column number. */
+  col?: number;
 }
 
 export interface ImportedProfile {
   name: string;
-  /** Wall-clock start of the profile, in ms. */
-  startTime: number;
-  /** Wall-clock end of the profile, in ms. */
-  endTime: number;
-  root: ImportedFrameNode;
+  unit: 'microseconds';
+  startValue: number;
+  endValue: number;
+  frames: ImportedFrame[];
+  /** Each sample is a stack of frame indices, outermost first. */
+  samples: number[][];
+  /** Weight of each sample, aligned with `samples`. */
+  weights: number[];
 }
 
-export interface CpuProfileImportOptions {
-  /** Display name for the imported profile. */
-  name?: string;
-  /** Drop the synthetic `(idle)` node. Defaults to `true`. */
-  dropIdle?: boolean;
-  /** Drop the synthetic `(program)` node. Defaults to `false`. */
-  dropProgram?: boolean;
-}
+const ROOT_NAME = '(root)';
 
-const US_PER_MS = 1000;
-
-export class CpuProfileParseError extends Error {
-  constructor(message: string) {
-    super(`Invalid .cpuprofile: ${message}`);
-    this.name = 'CpuProfileParseError';
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-/**
- * Some tools wrap the profile (e.g. `{ profile: {...} }` from the inspector
- * protocol `Profiler.stop` response). Unwrap those shapes here.
- */
-function unwrap(input: unknown): unknown {
-  if (isRecord(input) && !Array.isArray(input.nodes) && isRecord(input.profile)) {
-    return input.profile;
-  }
-  return input;
-}
-
-export function isCpuProfile(input: unknown): input is CpuProfile {
-  const value = unwrap(input);
+export function isCpuProfile(value: unknown): value is CpuProfile {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Partial<CpuProfile>;
   return (
-    isRecord(value) &&
-    Array.isArray(value.nodes) &&
-    typeof value.startTime === 'number' &&
-    typeof value.endTime === 'number'
+    Array.isArray(v.nodes) &&
+    typeof v.startTime === 'number' &&
+    typeof v.endTime === 'number'
   );
 }
 
-function validate(input: unknown): CpuProfile {
-  const value = unwrap(input);
-  if (!isRecord(value)) throw new CpuProfileParseError('expected an object');
-  if (!Array.isArray(value.nodes)) throw new CpuProfileParseError('missing `nodes` array');
-  if (typeof value.startTime !== 'number' || typeof value.endTime !== 'number') {
-    throw new CpuProfileParseError('missing `startTime` / `endTime`');
+export function parseCpuProfile(input: string | unknown, name = 'profile'): ImportedProfile {
+  const raw = typeof input === 'string' ? JSON.parse(input) : input;
+  if (!isCpuProfile(raw)) {
+    throw new Error('flamestack: input is not a valid .cpuprofile');
   }
-  for (const node of value.nodes as unknown[]) {
-    if (!isRecord(node) || typeof node.id !== 'number' || !isRecord(node.callFrame)) {
-      throw new CpuProfileParseError('malformed node entry');
-    }
-  }
-  const profile = value as unknown as CpuProfile;
-  if (
-    profile.samples &&
-    profile.timeDeltas &&
-    profile.samples.length !== profile.timeDeltas.length
-  ) {
-    throw new CpuProfileParseError('`samples` and `timeDeltas` length mismatch');
-  }
-  return profile;
+  return importCpuProfile(raw, name);
 }
 
-/** Compute self time (in microseconds) per node id. */
-function computeSelfTimes(profile: CpuProfile): Map<number, number> {
-  const self = new Map<number, number>();
-  const { samples, timeDeltas } = profile;
+export function importCpuProfile(profile: CpuProfile, name = 'profile'): ImportedProfile {
+  const nodeById = new Map<number, CpuProfileNode>();
+  for (const node of profile.nodes) nodeById.set(node.id, node);
 
-  if (samples && timeDeltas && samples.length > 0) {
-    // timeDeltas[i] is the delta between sample i-1 and sample i. The duration
-    // attributed to sample i is the gap until the next sample. The final
-    // sample is attributed the remaining time until endTime, if positive.
-    let timestamp = profile.startTime;
-    const timestamps: number[] = new Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-      timestamp += timeDeltas[i];
-      timestamps[i] = timestamp;
-    }
-    for (let i = 0; i < samples.length; i++) {
-      const next = i + 1 < samples.length ? timestamps[i + 1] : profile.endTime;
-      const duration = Math.max(0, next - timestamps[i]);
-      const id = samples[i];
-      self.set(id, (self.get(id) ?? 0) + duration);
-    }
-    return self;
-  }
-
-  // Fallback: distribute total duration across hit counts.
-  const totalHits = profile.nodes.reduce((sum, n) => sum + (n.hitCount ?? 0), 0);
-  if (totalHits === 0) return self;
-  const interval = (profile.endTime - profile.startTime) / totalHits;
+  // Resolve parents from both the `parent` field and `children` arrays.
+  // Previously only `children` was used and nodes were assumed to appear in
+  // topological order, which is not guaranteed (Node's --cpu-prof output
+  // frequently lists children before their parents).
+  const parentOf = new Map<number, number>();
   for (const node of profile.nodes) {
-    if (node.hitCount) self.set(node.id, node.hitCount * interval);
-  }
-  return self;
-}
-
-/** Build a child map, honouring either `children` arrays or `parent` links. */
-function buildChildMap(nodes: CpuProfileNode[]): Map<number, number[]> {
-  const children = new Map<number, number[]>();
-  const hasChildArrays = nodes.some((n) => Array.isArray(n.children));
-  for (const node of nodes) {
-    if (hasChildArrays) {
-      children.set(node.id, node.children ? [...node.children] : []);
-    } else if (!children.has(node.id)) {
-      children.set(node.id, []);
+    if (typeof node.parent === 'number') parentOf.set(node.id, node.parent);
+    if (node.children) {
+      for (const childId of node.children) parentOf.set(childId, node.id);
     }
   }
-  if (!hasChildArrays) {
-    for (const node of nodes) {
-      if (node.parent === undefined) continue;
-      const list = children.get(node.parent);
-      if (list) list.push(node.id);
-      else children.set(node.parent, [node.id]);
+
+  const frames: ImportedFrame[] = [];
+  const frameIndexByKey = new Map<string, number>();
+  const frameIndexForNode = (node: CpuProfileNode): number => {
+    const cf = node.callFrame;
+    const fnName = cf.functionName || '(anonymous)';
+    const key = `${fnName}\u0000${cf.url}\u0000${cf.lineNumber}\u0000${cf.columnNumber}`;
+    let index = frameIndexByKey.get(key);
+    if (index === undefined) {
+      const frame: ImportedFrame = { name: fnName };
+      if (cf.url) frame.file = cf.url;
+      // V8 positions are 0-based; everything else in flamestack is 1-based.
+      if (cf.lineNumber >= 0) frame.line = cf.lineNumber + 1;
+      if (cf.columnNumber >= 0) frame.col = cf.columnNumber + 1;
+      index = frames.length;
+      frames.push(frame);
+      frameIndexByKey.set(key, index);
     }
-  }
-  return children;
-}
-
-function findRootId(nodes: CpuProfileNode[], childMap: Map<number, number[]>): number {
-  const referenced = new Set<number>();
-  for (const list of childMap.values()) for (const id of list) referenced.add(id);
-  const root = nodes.find((n) => !referenced.has(n.id));
-  if (!root) throw new CpuProfileParseError('could not determine root node');
-  return root.id;
-}
-
-function frameName(frame: CpuProfileCallFrame): string {
-  if (frame.functionName) return frame.functionName;
-  if (frame.url) return `(anonymous ${frame.url.split('/').pop() ?? frame.url})`;
-  return '(anonymous)';
-}
-
-/**
- * Convert a parsed `.cpuprofile` object (or its JSON string) into a frame tree.
- */
-export function importCpuProfile(
-  input: unknown,
-  options: CpuProfileImportOptions = {},
-): ImportedProfile {
-  const raw = typeof input === 'string' ? safeParse(input) : input;
-  const profile = validate(raw);
-  const dropIdle = options.dropIdle ?? true;
-  const dropProgram = options.dropProgram ?? false;
-
-  const byId = new Map<number, CpuProfileNode>();
-  for (const node of profile.nodes) byId.set(node.id, node);
-
-  const childMap = buildChildMap(profile.nodes);
-  const selfTimes = computeSelfTimes(profile);
-  const rootId = findRootId(profile.nodes, childMap);
-
-  const shouldDrop = (node: CpuProfileNode): boolean => {
-    const name = node.callFrame.functionName;
-    return (dropIdle && name === '(idle)') || (dropProgram && name === '(program)');
+    return index;
   };
 
-  // Iterative post-order traversal to avoid stack overflow on deep profiles.
-  const built = new Map<number, ImportedFrameNode>();
-  const stack: Array<{ id: number; visited: boolean }> = [{ id: rootId, visited: false }];
-  const seen = new Set<number>();
-
-  while (stack.length > 0) {
-    const entry = stack.pop()!;
-    const node = byId.get(entry.id);
-    if (!node) continue;
-
-    if (!entry.visited) {
-      if (seen.has(entry.id)) continue; // guard against cycles
-      seen.add(entry.id);
-      stack.push({ id: entry.id, visited: true });
-      for (const childId of childMap.get(entry.id) ?? []) {
-        stack.push({ id: childId, visited: false });
+  const stackCache = new Map<number, number[]>();
+  const stackForNode = (nodeId: number): number[] => {
+    const cached = stackCache.get(nodeId);
+    if (cached) return cached;
+    const stack: number[] = [];
+    const seen = new Set<number>();
+    let current: number | undefined = nodeId;
+    while (current !== undefined && !seen.has(current)) {
+      seen.add(current);
+      const node = nodeById.get(current);
+      if (!node) break;
+      if (node.callFrame.functionName !== ROOT_NAME || parentOf.has(current)) {
+        stack.push(frameIndexForNode(node));
       }
-      continue;
+      current = parentOf.get(current);
     }
+    stack.reverse();
+    stackCache.set(nodeId, stack);
+    return stack;
+  };
 
-    const selfTime = (selfTimes.get(node.id) ?? 0) / US_PER_MS;
-    const children: ImportedFrameNode[] = [];
-    let childTotal = 0;
-    for (const childId of childMap.get(node.id) ?? []) {
-      const childNode = byId.get(childId);
-      const child = built.get(childId);
-      if (!childNode || !child || shouldDrop(childNode)) continue;
-      if (child.totalTime <= 0) continue;
-      children.push(child);
-      childTotal += child.totalTime;
+  const samples: number[][] = [];
+  const weights: number[] = [];
+
+  if (profile.samples && profile.samples.length > 0 && profile.timeDeltas) {
+    const count = Math.min(profile.samples.length, profile.timeDeltas.length);
+
+    // Reconstruct absolute timestamps. Deltas can be negative when V8
+    // records samples out of order, so sort before computing durations.
+    const ticks: Array<{ nodeId: number; time: number }> = [];
+    let time = profile.startTime;
+    for (let i = 0; i < count; i++) {
+      time += profile.timeDeltas[i];
+      ticks.push({ nodeId: profile.samples[i], time });
     }
-    children.sort((a, b) => a.name.localeCompare(b.name));
+    ticks.sort((a, b) => a.time - b.time);
 
-    const { callFrame } = node;
-    built.set(node.id, {
-      name: frameName(callFrame),
-      file: callFrame.url || undefined,
-      // V8 line/column numbers are zero-based; expose one-based values.
-      line: callFrame.lineNumber >= 0 ? callFrame.lineNumber + 1 : undefined,
-      column: callFrame.columnNumber >= 0 ? callFrame.columnNumber + 1 : undefined,
-      selfTime,
-      totalTime: selfTime + childTotal,
-      children,
-    });
+    // A sample's weight is the time until the *next* sample. The old code
+    // used timeDeltas[i] directly, which is the gap *before* the sample and
+    // shifted every duration onto the wrong stack.
+    for (let i = 0; i < ticks.length; i++) {
+      const end = i + 1 < ticks.length ? ticks[i + 1].time : profile.endTime;
+      const weight = Math.max(0, end - ticks[i].time);
+      if (weight === 0) continue;
+      const stack = stackForNode(ticks[i].nodeId);
+      if (stack.length === 0) continue;
+      samples.push(stack);
+      weights.push(weight);
+    }
+  } else {
+    // No sample timeline: fall back to hit counts spread over the duration.
+    const totalHits = profile.nodes.reduce((sum, n) => sum + (n.hitCount ?? 0), 0);
+    const duration = Math.max(0, profile.endTime - profile.startTime);
+    const interval = totalHits > 0 ? duration / totalHits : 0;
+    for (const node of profile.nodes) {
+      const hits = node.hitCount ?? 0;
+      if (hits <= 0) continue;
+      const stack = stackForNode(node.id);
+      if (stack.length === 0) continue;
+      samples.push(stack);
+      weights.push(interval > 0 ? hits * interval : hits);
+    }
   }
-
-  const root = built.get(rootId);
-  if (!root) throw new CpuProfileParseError('failed to build call tree');
 
   return {
-    name: options.name ?? 'cpuprofile',
-    startTime: profile.startTime / US_PER_MS,
-    endTime: profile.endTime / US_PER_MS,
-    root: { ...root, name: '(root)', file: undefined, line: undefined, column: undefined },
+    name,
+    unit: 'microseconds',
+    startValue: profile.startTime,
+    endValue: profile.endTime,
+    frames,
+    samples,
+    weights,
   };
-}
-
-function safeParse(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    throw new CpuProfileParseError(`JSON parse failed (${(err as Error).message})`);
-  }
 }
