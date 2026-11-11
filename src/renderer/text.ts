@@ -1,109 +1,132 @@
 /**
- * Label fitting helpers for the canvas renderer.
+ * Text layout helpers for the canvas renderer.
  *
- * Frame rectangles are often narrower than the function name they represent.
- * Clipping mid-glyph looks rough and hides that the name was shortened, so
- * labels are trimmed to whole characters and suffixed with an ellipsis.
- * Text measurement is one of the more expensive canvas calls, so widths are
- * memoized per font.
+ * Frame labels are drawn many times per animation frame while zooming and
+ * panning, so measurement is cached and truncation uses a binary search
+ * rather than trimming one character at a time.
  */
 
-export const ELLIPSIS = '\u2026';
+export type MeasureFn = (text: string) => number;
 
-/**
- * Minimal subset of CanvasRenderingContext2D needed for measuring text.
- * Accepting an interface keeps this module testable without a DOM.
- */
-export interface TextMeasurer {
+export interface MeasureContext {
   font: string;
   measureText(text: string): { width: number };
 }
 
-export interface FitOptions {
-  /**
-   * Minimum number of visible characters (excluding the ellipsis) required
-   * before a label is drawn at all. Below this an empty string is returned,
-   * which avoids lone letters scattered across tiny frames.
-   */
-  minChars?: number;
-}
+export const ELLIPSIS = '\u2026';
 
-const DEFAULT_MIN_CHARS = 2;
-const DEFAULT_MAX_ENTRIES = 5000;
+/** Labels shorter than this (in characters, excluding the ellipsis) are not worth drawing. */
+export const MIN_VISIBLE_CHARS = 2;
 
-export class LabelFitter {
-  private readonly widths = new Map<string, number>();
-  private cachedFont = '';
+const DEFAULT_CACHE_SIZE = 4096;
+
+/**
+ * Caches text widths per font. The cache is cleared automatically whenever
+ * the context font changes, and is bounded to avoid unbounded growth when
+ * rendering very large traces.
+ */
+export class TextMeasurer {
+  private readonly cache = new Map<string, number>();
+  private font = '';
 
   constructor(
-    private readonly measurer: TextMeasurer,
-    private readonly maxEntries: number = DEFAULT_MAX_ENTRIES,
+    private readonly ctx: MeasureContext,
+    private readonly maxEntries: number = DEFAULT_CACHE_SIZE,
   ) {}
 
-  /** Returns the rendered width of `text` in the measurer's current font. */
-  measure(text: string): number {
-    this.syncFont();
-    const cached = this.widths.get(text);
+  readonly measure: MeasureFn = (text: string): number => {
+    if (text.length === 0) return 0;
+
+    if (this.ctx.font !== this.font) {
+      this.font = this.ctx.font;
+      this.cache.clear();
+    }
+
+    const cached = this.cache.get(text);
     if (cached !== undefined) return cached;
 
-    const width = this.measurer.measureText(text).width;
-    if (this.widths.size >= this.maxEntries) {
-      // A full reset is cheaper than LRU bookkeeping and the cache
-      // repopulates within a frame or two of rendering.
-      this.widths.clear();
+    const width = this.ctx.measureText(text).width;
+    if (this.cache.size >= this.maxEntries) {
+      // Map preserves insertion order, so the first key is the oldest entry.
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
     }
-    this.widths.set(text, width);
+    this.cache.set(text, width);
     return width;
-  }
+  };
 
-  /**
-   * Returns `text` unchanged if it fits in `maxWidth`, otherwise the longest
-   * prefix that fits once an ellipsis is appended. Returns an empty string
-   * when not even `minChars` characters fit.
-   */
-  fit(text: string, maxWidth: number, options: FitOptions = {}): string {
-    const minChars = Math.max(0, options.minChars ?? DEFAULT_MIN_CHARS);
-
-    if (!text || maxWidth <= 0) return '';
-    if (this.measure(text) <= maxWidth) return text;
-    if (this.measure(ELLIPSIS) > maxWidth) return '';
-
-    // Binary search for the largest prefix length whose truncated form fits.
-    let lo = 0;
-    let hi = text.length - 1;
-    let best = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.measure(this.truncated(text, mid)) <= maxWidth) {
-        best = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-
-    if (best < minChars) return '';
-    return this.truncated(text, best);
-  }
-
-  /** Drops all memoized widths, e.g. after a devicePixelRatio change. */
   clear(): void {
-    this.widths.clear();
+    this.cache.clear();
   }
 
   get size(): number {
-    return this.widths.size;
+    return this.cache.size;
   }
+}
 
-  private truncated(text: string, length: number): string {
-    return text.slice(0, length).trimEnd() + ELLIPSIS;
-  }
+export function createMeasurer(ctx: MeasureContext, maxEntries?: number): TextMeasurer {
+  return new TextMeasurer(ctx, maxEntries);
+}
 
-  private syncFont(): void {
-    const font = this.measurer.font;
-    if (font !== this.cachedFont) {
-      this.widths.clear();
-      this.cachedFont = font;
+export interface TruncateOptions {
+  /** Minimum number of characters to keep before giving up. */
+  minChars?: number;
+  /** Suffix appended to truncated labels. */
+  ellipsis?: string;
+}
+
+/**
+ * Fits `label` into `maxWidth` pixels, appending an ellipsis if it had to be
+ * shortened. Returns an empty string when not even `minChars` characters
+ * fit. Splits on code points so surrogate pairs are never broken.
+ */
+export function truncateLabel(
+  label: string,
+  maxWidth: number,
+  measure: MeasureFn,
+  options: TruncateOptions = {},
+): string {
+  const minChars = Math.max(1, options.minChars ?? MIN_VISIBLE_CHARS);
+  const ellipsis = options.ellipsis ?? ELLIPSIS;
+
+  if (!label || !(maxWidth > 0)) return '';
+  if (measure(label) <= maxWidth) return label;
+
+  const ellipsisWidth = measure(ellipsis);
+  if (ellipsisWidth >= maxWidth) return '';
+
+  const chars = Array.from(label);
+  if (chars.length <= minChars) return '';
+
+  const budget = maxWidth - ellipsisWidth;
+
+  // Largest prefix length whose width fits in the budget.
+  let lo = 0;
+  let hi = chars.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (measure(chars.slice(0, mid).join('')) <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
     }
   }
+
+  if (lo < minChars) return '';
+  return chars.slice(0, lo).join('').trimEnd() + ellipsis;
+}
+
+/** @deprecated Use {@link truncateLabel}. Kept for backwards compatibility. */
+export const fitLabel = truncateLabel;
+
+/**
+ * Produces a compact display name for a frame. File paths are reduced to
+ * their basename so the function name stays visible in narrow frames.
+ */
+export function formatFrameLabel(name: string, file?: string, line?: number): string {
+  const fn = name.trim() || '(anonymous)';
+  if (!file) return fn;
+
+  const base = file.split(/[\\/]/).filter(Boolean).pop() ?? file;
+  return line !== undefined && line > 0 ? `${fn} ${base}:${line}` : `${fn} ${base}`;
 }

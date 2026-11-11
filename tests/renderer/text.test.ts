@@ -1,72 +1,108 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ELLIPSIS, LabelFitter, type TextMeasurer } from '../../src/renderer/text';
+import {
+  ELLIPSIS,
+  TextMeasurer,
+  fitLabel,
+  formatFrameLabel,
+  truncateLabel,
+  type MeasureContext,
+} from '../../src/renderer/text';
 
-function createMeasurer(charWidth = 10): TextMeasurer & { calls: number } {
-  const measurer = {
-    font: '12px monospace',
+const CHAR_WIDTH = 10;
+const measure = (text: string): number => Array.from(text).length * CHAR_WIDTH;
+
+function fakeContext(): MeasureContext & { calls: number } {
+  const ctx = {
+    font: '12px sans-serif',
     calls: 0,
     measureText(text: string) {
-      measurer.calls++;
-      return { width: text.length * charWidth };
+      ctx.calls++;
+      return { width: measure(text) };
     },
   };
-  return measurer;
+  return ctx;
 }
 
-describe('LabelFitter', () => {
+describe('truncateLabel', () => {
   it('returns the label unchanged when it fits', () => {
-    const fitter = new LabelFitter(createMeasurer());
-    expect(fitter.fit('render', 60)).toBe('render');
+    expect(truncateLabel('render', 60, measure)).toBe('render');
   });
 
-  it('truncates with an ellipsis when the label is too wide', () => {
-    const fitter = new LabelFitter(createMeasurer());
-    // 5 slots: 4 characters + ellipsis
-    expect(fitter.fit('renderFrame', 50)).toBe(`rend${ELLIPSIS}`);
-  });
-
-  it('trims trailing whitespace before the ellipsis', () => {
-    const fitter = new LabelFitter(createMeasurer());
-    expect(fitter.fit('foo bar baz', 50)).toBe(`foo${ELLIPSIS}`);
+  it('truncates with an ellipsis to the widest fitting prefix', () => {
+    const result = truncateLabel('processQueue', 60, measure);
+    expect(result).toBe(`proce${ELLIPSIS}`);
+    expect(measure(result)).toBeLessThanOrEqual(60);
   });
 
   it('returns an empty string when fewer than minChars fit', () => {
-    const fitter = new LabelFitter(createMeasurer());
-    expect(fitter.fit('renderFrame', 20)).toBe('');
-    expect(fitter.fit('renderFrame', 20, { minChars: 1 })).toBe(`r${ELLIPSIS}`);
+    expect(truncateLabel('processQueue', 25, measure)).toBe('');
+    expect(truncateLabel('processQueue', 25, measure, { minChars: 1 })).toBe(`p${ELLIPSIS}`);
   });
 
-  it('handles empty input and non-positive widths', () => {
-    const fitter = new LabelFitter(createMeasurer());
-    expect(fitter.fit('', 100)).toBe('');
-    expect(fitter.fit('render', 0)).toBe('');
-    expect(fitter.fit('render', -5)).toBe('');
+  it('handles empty, zero, and NaN widths', () => {
+    expect(truncateLabel('', 100, measure)).toBe('');
+    expect(truncateLabel('abc', 0, measure)).toBe('');
+    expect(truncateLabel('abc', Number.NaN, measure)).toBe('');
   });
 
-  it('memoizes measurements', () => {
-    const measurer = createMeasurer();
-    const fitter = new LabelFitter(measurer);
-    fitter.fit('renderFrame', 50);
-    const callsAfterFirst = measurer.calls;
-    fitter.fit('renderFrame', 50);
-    expect(measurer.calls).toBe(callsAfterFirst);
+  it('does not split surrogate pairs', () => {
+    const result = truncateLabel('\u{1F525}\u{1F525}\u{1F525}\u{1F525}', 30, measure);
+    expect(result).toBe(`\u{1F525}\u{1F525}${ELLIPSIS}`);
+  });
+
+  it('trims trailing whitespace before the ellipsis', () => {
+    expect(truncateLabel('ab cdefgh', 40, measure)).toBe(`ab${ELLIPSIS}`);
+  });
+
+  it('keeps fitLabel as an alias', () => {
+    expect(fitLabel).toBe(truncateLabel);
+  });
+});
+
+describe('TextMeasurer', () => {
+  it('caches measurements', () => {
+    const ctx = fakeContext();
+    const m = new TextMeasurer(ctx);
+    m.measure('hello');
+    m.measure('hello');
+    expect(ctx.calls).toBe(1);
   });
 
   it('invalidates the cache when the font changes', () => {
-    const measurer = createMeasurer();
-    const spy = vi.spyOn(measurer, 'measureText');
-    const fitter = new LabelFitter(measurer);
-
-    fitter.measure('render');
-    measurer.font = '14px monospace';
-    fitter.measure('render');
-
-    expect(spy).toHaveBeenCalledTimes(2);
+    const ctx = fakeContext();
+    const m = new TextMeasurer(ctx);
+    m.measure('hello');
+    ctx.font = 'bold 12px sans-serif';
+    m.measure('hello');
+    expect(ctx.calls).toBe(2);
   });
 
-  it('bounds the cache size', () => {
-    const fitter = new LabelFitter(createMeasurer(), 3);
-    for (const label of ['a', 'b', 'c', 'd', 'e']) fitter.measure(label);
-    expect(fitter.size).toBeLessThanOrEqual(3);
+  it('evicts the oldest entry when full', () => {
+    const ctx = fakeContext();
+    const spy = vi.spyOn(ctx, 'measureText');
+    const m = new TextMeasurer(ctx, 2);
+    m.measure('a');
+    m.measure('b');
+    m.measure('c');
+    expect(m.size).toBe(2);
+    m.measure('a');
+    expect(spy).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not measure empty strings', () => {
+    const ctx = fakeContext();
+    expect(new TextMeasurer(ctx).measure('')).toBe(0);
+    expect(ctx.calls).toBe(0);
+  });
+});
+
+describe('formatFrameLabel', () => {
+  it('uses the basename of the file', () => {
+    expect(formatFrameLabel('load', '/app/src/loader.ts', 42)).toBe('load loader.ts:42');
+    expect(formatFrameLabel('load', 'C:\\app\\loader.ts')).toBe('load loader.ts');
+  });
+
+  it('labels anonymous frames', () => {
+    expect(formatFrameLabel('  ')).toBe('(anonymous)');
   });
 });
