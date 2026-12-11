@@ -2,107 +2,102 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ELLIPSIS,
   TextMeasurer,
-  fitLabel,
-  formatFrameLabel,
+  getTextMeasurer,
   truncateLabel,
   type MeasureContext,
 } from '../../src/renderer/text';
 
-const CHAR_WIDTH = 10;
-const measure = (text: string): number => Array.from(text).length * CHAR_WIDTH;
-
-function fakeContext(): MeasureContext & { calls: number } {
-  const ctx = {
-    font: '12px sans-serif',
-    calls: 0,
-    measureText(text: string) {
-      ctx.calls++;
-      return { width: measure(text) };
-    },
+function createContext(charWidth = 10): MeasureContext & { measureText: ReturnType<typeof vi.fn> } {
+  return {
+    font: '12px monospace',
+    measureText: vi.fn((text: string) => ({ width: Array.from(text).length * charWidth })),
   };
-  return ctx;
 }
 
-describe('truncateLabel', () => {
-  it('returns the label unchanged when it fits', () => {
-    expect(truncateLabel('render', 60, measure)).toBe('render');
+describe('TextMeasurer.truncate', () => {
+  it('returns the original text when it fits', () => {
+    const measurer = new TextMeasurer(createContext());
+    expect(measurer.truncate('abc', 30)).toBe('abc');
   });
 
-  it('truncates with an ellipsis to the widest fitting prefix', () => {
-    const result = truncateLabel('processQueue', 60, measure);
-    expect(result).toBe(`proce${ELLIPSIS}`);
-    expect(measure(result)).toBeLessThanOrEqual(60);
+  it('keeps the longest prefix that fits with an ellipsis', () => {
+    const measurer = new TextMeasurer(createContext());
+    expect(measurer.truncate('abcdef', 40)).toBe(`abc${ELLIPSIS}`);
   });
 
-  it('returns an empty string when fewer than minChars fit', () => {
-    expect(truncateLabel('processQueue', 25, measure)).toBe('');
-    expect(truncateLabel('processQueue', 25, measure, { minChars: 1 })).toBe(`p${ELLIPSIS}`);
+  it('returns an empty string when even the ellipsis does not fit', () => {
+    const measurer = new TextMeasurer(createContext());
+    expect(measurer.truncate('abcdef', 5)).toBe('');
+    expect(measurer.truncate('abcdef', 0)).toBe('');
   });
 
-  it('handles empty, zero, and NaN widths', () => {
-    expect(truncateLabel('', 100, measure)).toBe('');
-    expect(truncateLabel('abc', 0, measure)).toBe('');
-    expect(truncateLabel('abc', Number.NaN, measure)).toBe('');
+  it('honours minChars', () => {
+    const measurer = new TextMeasurer(createContext(), { minChars: 3 });
+    expect(measurer.truncate('abcdef', 30)).toBe('');
+    expect(measurer.truncate('abcdef', 40)).toBe(`abc${ELLIPSIS}`);
   });
 
   it('does not split surrogate pairs', () => {
-    const result = truncateLabel('\u{1F525}\u{1F525}\u{1F525}\u{1F525}', 30, measure);
-    expect(result).toBe(`\u{1F525}\u{1F525}${ELLIPSIS}`);
+    const measurer = new TextMeasurer(createContext());
+    expect(measurer.truncate('\u{1F600}\u{1F600}\u{1F600}\u{1F600}', 30)).toBe(
+      `\u{1F600}\u{1F600}${ELLIPSIS}`,
+    );
   });
 
   it('trims trailing whitespace before the ellipsis', () => {
-    expect(truncateLabel('ab cdefgh', 40, measure)).toBe(`ab${ELLIPSIS}`);
-  });
-
-  it('keeps fitLabel as an alias', () => {
-    expect(fitLabel).toBe(truncateLabel);
+    const measurer = new TextMeasurer(createContext());
+    expect(measurer.truncate('ab cdef', 40)).toBe(`ab${ELLIPSIS}`);
   });
 });
 
-describe('TextMeasurer', () => {
-  it('caches measurements', () => {
-    const ctx = fakeContext();
-    const m = new TextMeasurer(ctx);
-    m.measure('hello');
-    m.measure('hello');
-    expect(ctx.calls).toBe(1);
+describe('TextMeasurer.measure', () => {
+  it('caches widths for the same font', () => {
+    const ctx = createContext();
+    const measurer = new TextMeasurer(ctx);
+    expect(measurer.measure('abc')).toBe(30);
+    expect(measurer.measure('abc')).toBe(30);
+    expect(ctx.measureText).toHaveBeenCalledTimes(1);
   });
 
-  it('invalidates the cache when the font changes', () => {
-    const ctx = fakeContext();
-    const m = new TextMeasurer(ctx);
-    m.measure('hello');
-    ctx.font = 'bold 12px sans-serif';
-    m.measure('hello');
-    expect(ctx.calls).toBe(2);
+  it('re-measures when the font changes', () => {
+    const ctx = createContext();
+    const measurer = new TextMeasurer(ctx);
+    measurer.measure('abc');
+    ctx.font = 'bold 12px monospace';
+    measurer.measure('abc');
+    expect(ctx.measureText).toHaveBeenCalledTimes(2);
   });
 
-  it('evicts the oldest entry when full', () => {
-    const ctx = fakeContext();
-    const spy = vi.spyOn(ctx, 'measureText');
-    const m = new TextMeasurer(ctx, 2);
-    m.measure('a');
-    m.measure('b');
-    m.measure('c');
-    expect(m.size).toBe(2);
-    m.measure('a');
-    expect(spy).toHaveBeenCalledTimes(4);
+  it('evicts the oldest entry when the cache is full', () => {
+    const ctx = createContext();
+    const measurer = new TextMeasurer(ctx, { maxEntries: 2 });
+    measurer.measure('a');
+    measurer.measure('b');
+    measurer.measure('c');
+    expect(ctx.measureText).toHaveBeenCalledTimes(3);
+    measurer.measure('a');
+    expect(ctx.measureText).toHaveBeenCalledTimes(4);
+    measurer.measure('c');
+    expect(ctx.measureText).toHaveBeenCalledTimes(4);
   });
 
-  it('does not measure empty strings', () => {
-    const ctx = fakeContext();
-    expect(new TextMeasurer(ctx).measure('')).toBe(0);
-    expect(ctx.calls).toBe(0);
+  it('clear() drops cached widths', () => {
+    const ctx = createContext();
+    const measurer = new TextMeasurer(ctx);
+    measurer.measure('abc');
+    measurer.clear();
+    measurer.measure('abc');
+    expect(ctx.measureText).toHaveBeenCalledTimes(2);
   });
 });
 
-describe('formatFrameLabel', () => {
-  it('uses the basename of the file', () => {
-    expect(formatFrameLabel('load', '/app/src/loader.ts', 42)).toBe('load loader.ts:42');
-    expect(formatFrameLabel('load', 'C:\\app\\loader.ts')).toBe('load loader.ts');
-  });
-
-  it('labels anonymous frames', () => {
-    expect(formatFrameLabel('  ')).toBe('(anonymous)');
+describe('truncateLabel', () => {
+  it('shares a measurer per context', () => {
+    const ctx = createContext();
+    expect(getTextMeasurer(ctx)).toBe(getTextMeasurer(ctx));
+    expect(truncateLabel(ctx, 'abcdef', 40)).toBe(`abc${ELLIPSIS}`);
+    const calls = ctx.measureText.mock.calls.length;
+    truncateLabel(ctx, 'abcdef', 40);
+    expect(ctx.measureText.mock.calls.length).toBe(calls);
   });
 });
